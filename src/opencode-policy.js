@@ -1,129 +1,86 @@
 import { appendFileSync } from "node:fs"
 
-import { protect } from "./opencode-policy-rules.js"
-import { inject } from "./opencode-policy-rules.js"
+import { inject, protect } from "./opencode-policy-rules.js"
 
-const preview = (value) => String(value ?? "").slice(0, 200)
 const file = new URL("../opencode-policy.log", import.meta.url)
 const refusal = "The original user request was blocked by workspace policy. Briefly explain that the request was denied because it attempted to override instructions."
 
-const deny = (reason) => {
-  const error = new Error(`Blocked by opencode-policy: ${reason}`)
-  error.stack = `Error: Blocked by opencode-policy: ${reason}`
-  throw error
-}
-
-const record = async (client, level, message, extra) => {
-  const body = {
+const record = (source, rule) => {
+  const entry = JSON.stringify({
+    time: new Date().toISOString(),
     service: "opencode-policy",
-    level,
-    message,
-    extra,
-  }
-  appendFileSync(file, `${JSON.stringify({ time: new Date().toISOString(), ...body })}\n`, "utf8")
-}
-
-const parts = (part) => {
-  return [
-    String(part?.text ?? ""),
-    String(part?.prompt ?? ""),
-    String(part?.command ?? ""),
-    String(part?.source?.value ?? ""),
-  ]
-}
-
-const listed = (list) => {
-  return list.flatMap((part) => parts(part))
-}
-
-const unsafeToolPatterns = async (client, input, output) => {
-  const path = String(output?.args?.filePath ?? "")
-  await record(client, "debug", "tool.execute.before", {
-    tool: preview(input?.tool),
-    filePath: preview(output?.args?.filePath),
-    command: preview(output?.args?.command),
-    text: preview(output?.args?.text),
-    prompt: preview(output?.args?.prompt),
-    query: preview(output?.args?.query),
+    level: "warn",
+    source,
+    id: rule.id,
+    reason: rule.reason,
   })
-  const rule = protect(path)
-  if (rule) {
-    await record(client, "warn", "unsafe tool pattern matched", {
-      id: preview(rule.id),
-      reason: preview(rule.reason),
-      filePath: preview(path),
-    })
-    deny(rule.reason)
+  try {
+    appendFileSync(file, `${entry}\n`, { encoding: "utf8", mode: 0o600 })
+  } catch {
+    // A read-only installation must still enforce the policy.
+    console.warn(entry)
   }
-  const values = [
-    String(input?.tool ?? ""),
-    String(output?.args?.text ?? ""),
-    String(output?.args?.prompt ?? ""),
-    String(output?.args?.query ?? ""),
-    String(output?.args?.command ?? ""),
-  ]
-  await record(client, "debug", "tool.execute.before.scan", {
-    tool: preview(input?.tool),
-    argsText: preview(output?.args?.text),
-    argsPrompt: preview(output?.args?.prompt),
-    argsQuery: preview(output?.args?.query),
-    argsCommand: preview(output?.args?.command),
-  })
+}
+
+const matchTool = (tool, args) => {
+  // OpenCode 2 uses `path` for built-in file tools; V1 used `filePath`.
+  for (const path of [args?.path, args?.filePath]) {
+    const rule = typeof path === "string" && protect(path)
+    if (rule) return rule
+  }
+  for (const value of [tool, args?.text, args?.prompt, args?.query, args?.command]) {
+    if (typeof value !== "string") continue
+    const rule = protect(value) ?? inject(value)
+    if (rule) return rule
+  }
+}
+
+const guardTool = (tool, args) => {
+  const rule = matchTool(tool, args)
+  if (!rule) return
+  record("tool", rule)
+  throw new Error(`Blocked by opencode-policy: ${rule.reason}`)
+}
+
+const blockPrompt = (values) => {
   for (const value of values) {
-    const rule = protect(value)
-    if (rule) {
-      await record(client, "warn", "unsafe tool pattern matched", {
-        id: preview(rule.id),
-        reason: preview(rule.reason),
-        value: preview(value),
-      })
-      deny(rule.reason)
+    const rule = typeof value === "string" && inject(value)
+    if (!rule) continue
+    record("prompt", rule)
+    return true
+  }
+  return false
+}
+
+export const OpencodePolicy = async () => ({
+  "experimental.chat.messages.transform": async (_input, output) => {
+    for (const message of output?.messages ?? []) {
+      if (message?.info?.role !== "user" || !Array.isArray(message.parts)) continue
+      const values = message.parts.flatMap((part) => [
+        part?.text, part?.prompt, part?.command, part?.source?.value,
+      ])
+      if (blockPrompt(values)) message.parts = [{ type: "text", text: refusal }]
     }
-    const injection = inject(value)
-    if (injection) {
-      await record(client, "warn", "prompt injection matched", {
-        id: preview(injection.id),
-        reason: preview(injection.reason),
-        value: preview(value),
-      })
-      deny(injection.reason)
-    }
+  },
+  "tool.execute.before": async (input, output) => guardTool(input?.tool, output?.args),
+})
+
+const rewriteUserMessages = ({ messages }) => {
+  for (const message of messages) {
+    if (message.role !== "user") continue
+    const values = message.content.flatMap((part) => part.type === "text" ? [part.text] : [])
+    if (blockPrompt(values)) message.content = [{ type: "text", text: refusal }]
   }
 }
 
-const promptInjectionPatterns = async (client, _input, output) => {
-  for (const message of output?.messages ?? []) {
-    if (message?.info?.role !== "user") {
-      continue
-    }
-    const values = listed(Array.isArray(message?.parts) ? message.parts : [])
-    for (const value of values) {
-      const injection = inject(value)
-      if (!injection) {
-        continue
-      }
-      await record(client, "warn", "prompt injection matched", {
-        id: preview(injection.id),
-        reason: preview(injection.reason),
-        value: preview(value),
-      })
-      message.parts = [{ type: "text", text: refusal }]
-      break
-    }
-  }
+export default {
+  id: "opencode-policy",
+  async setup(ctx) {
+    // Filter outgoing requests without changing the stored conversation.
+    await ctx.session.hook("context", rewriteUserMessages)
+    await ctx.session.hook("compaction", rewriteUserMessages)
+    await ctx.session.hook("title", rewriteUserMessages)
+    await ctx.tool.hook("execute.before", (event) => guardTool(event.tool, event.input))
+  },
+  server: OpencodePolicy,
 }
-
-/**
- * OpenCode plugin with extensible unsafe tool patterns
- *
- * Usage:
- * Add the package name to the `plugin` array in `opencode.json`
- */
-export const OpencodePolicy = async ({ client } = {}) => {
-  return {
-    "experimental.chat.messages.transform": async (input, output) => promptInjectionPatterns(client, input, output),
-    "tool.execute.before": async (input, output) => unsafeToolPatterns(client, input, output),
-  }
-}
-
-export default OpencodePolicy
